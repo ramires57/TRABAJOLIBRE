@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#123c67">
+  <title>{% block title %}Constancias SENATI{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="{{ url_for('index') }}" aria-label="SENATI - inicio">
+      <span class="brand-mark">S</span>
+      <span><strong>SENATI</strong><small>Constancias de estudios</small></span>
+    </a>
+    <nav aria-label="Navegación principal">
+      {% if current_user %}
+        <a href="{{ url_for('dashboard') }}">Mis solicitudes</a>
+        <form class="inline-form" action="{{ url_for('logout') }}" method="post">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="nav-button" type="submit">Salir</button>
+        </form>
+      {% else %}
+        <a href="{{ url_for('login') }}">Ingresar</a>
+        <a class="nav-cta" href="{{ url_for('register') }}">Crear cuenta</a>
+      {% endif %}
+    </nav>
+  </header>
+  <main>
+    <div class="flash-stack" aria-live="polite">
+      {% for category, message in get_flashed_messages(with_categories=true) %}
+        <div class="flash flash-{{ category }}" role="status">{{ message }}</div>
+      {% endfor %}
+    </div>
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <span>Servicio de constancias de estudios</span>
+    <span>Atención accesible y segura</span>
+  </footer>
+</body>
+</html>

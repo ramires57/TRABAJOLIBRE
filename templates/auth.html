@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-layout">
+  <aside class="auth-aside">
+    <p class="eyebrow">SERVICIOS ACADÉMICOS</p>
+    <h1>{% block auth_heading %}{% endblock %}</h1>
+    <p>{% block auth_description %}{% endblock %}</p>
+    <div class="auth-aside-bottom">SENATI <span>·</span> Trámites digitales</div>
+  </aside>
+  <div class="auth-panel">
+    {% block auth_content %}{% endblock %}
+  </div>
+</section>
+{% endblock %}

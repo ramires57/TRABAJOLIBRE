@@ -1,0 +1,16 @@
+{% extends "auth.html" %}
+{% block title %}Ingresar | SENATI{% endblock %}
+{% block auth_heading %}Bienvenido/a de vuelta{% endblock %}
+{% block auth_description %}Ingresa para consultar tus solicitudes o iniciar un trámite académico.{% endblock %}
+{% block auth_content %}
+<h2>Ingresar</h2>
+<p class="form-intro">Usa el correo con el que registraste tu cuenta.</p>
+<form method="post" class="form-stack">
+  {{ form.hidden_tag() }}
+  <div class="field">{{ form.email.label }}{{ form.email(class_="input", autocomplete="email") }}</div>
+  <div class="field">{{ form.password.label }}{{ form.password(class_="input", autocomplete="current-password") }}</div>
+  {{ form.submit(class_="button button-primary button-wide") }}
+</form>
+<a class="forgot-link" href="{{ url_for('forgot_password') }}">¿Olvidaste tu contraseña?</a>
+<p class="auth-switch">¿Aún no tienes cuenta? <a href="{{ url_for('register') }}">Crear cuenta</a></p>
+{% endblock %}

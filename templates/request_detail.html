@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Detalle de solicitud | SENATI{% endblock %}
+{% block content %}
+<section class="page-wrap narrow">
+  <a class="back-link" href="{{ url_for('dashboard') }}">← Volver a solicitudes</a>
+  <div class="detail-heading">
+    <div><p class="eyebrow">SOLICITUD #{{ "%06d"|format(record.id) }}</p><h1>Constancia de estudios</h1></div>
+    <span class="status status-{{ record.status }}">{% if record.status == "pending" %}En revisión{% elif record.status == "approved" %}Aprobada{% else %}Rechazada{% endif %}</span>
+  </div>
+  <div class="detail-card">
+    <div class="detail-grid">
+      <div><span class="detail-label">Estudiante</span><strong>{{ record.full_name }}</strong></div>
+      <div><span class="detail-label">Código de estudiante</span><strong>{{ record.student_code }}</strong></div>
+      <div><span class="detail-label">Carrera o programa</span><strong>{{ record.program }}</strong></div>
+      <div><span class="detail-label">Periodo académico</span><strong>{{ record.academic_period }}</strong></div>
+      <div class="detail-full"><span class="detail-label">Motivo de la solicitud</span><strong>{{ record.purpose }}</strong></div>
+      <div><span class="detail-label">Fecha de solicitud</span><strong>{{ record.created_at }}</strong></div>
+      {% if record.certificate_number %}<div><span class="detail-label">Número de constancia</span><strong>{{ record.certificate_number }}</strong></div>{% endif %}
+    </div>
+    {% if record.admin_note %}
+      <div class="review-note"><strong>Observación académica</strong><p>{{ record.admin_note }}</p></div>
+    {% endif %}
+    {% if record.status == "approved" %}
+      <div class="certificate-actions">
+        <a class="button button-primary" href="{{ url_for('download_certificate', request_id=record.id) }}">Descargar constancia PDF</a>
+        <button class="button button-quiet" type="button" data-speak="{{ record.full_name }}. Constancia de estudios. Código de estudiante {{ record.student_code }}. Carrera {{ record.program }}. Periodo académico {{ record.academic_period }}. Número de constancia {{ record.certificate_number }}.">▶ Escuchar constancia</button>
+        <button class="button button-quiet" type="button" data-speech-stop>Detener audio</button>
+      </div>
+    {% endif %}
+  </div>
+  {% if current_user.role == "admin" and record.status == "pending" %}
+    <form method="post" action="{{ url_for('review_request', request_id=record.id) }}" class="card-form review-form">
+      {{ form.hidden_tag() }}
+      <h2>Revisión académica</h2>
+      <div class="field">{{ form.admin_note.label }}{{ form.admin_note(class_="input textarea", rows="3", placeholder="Añade una observación para el estudiante, si corresponde.") }}</div>
+      <div class="form-actions">
+        <button class="button button-danger" type="submit" name="decision" value="rejected">Rechazar solicitud</button>
+        <button class="button button-primary" type="submit" name="decision" value="approved">Aprobar y emitir</button>
+      </div>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

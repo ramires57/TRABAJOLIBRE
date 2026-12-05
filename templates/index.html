@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Constancias de estudios | SENATI{% endblock %}
+{% block content %}
+<section class="hero">
+  <div class="hero-copy">
+    <p class="eyebrow">SERVICIOS ACADÉMICOS DIGITALES</p>
+    <h1>Tu constancia de estudios,<br><span>sin hacer filas.</span></h1>
+    <p class="hero-lead">Solicita y consulta tus constancias de forma sencilla. Recibirás actualizaciones y podrás descargar el documento aprobado en PDF.</p>
+    <div class="hero-actions">
+      <a class="button button-primary" href="{{ url_for('register') }}">Solicitar constancia <span aria-hidden="true">→</span></a>
+      <a class="button button-quiet" href="{{ url_for('login') }}">Ya tengo una cuenta</a>
+    </div>
+    <div class="secure-note"><span class="status-dot"></span> Verificación de identidad por correo electrónico</div>
+  </div>
+  <div class="hero-card" aria-label="Resumen del proceso">
+    <div class="card-topline"><span class="mini-icon">✓</span><span>Un trámite más simple</span></div>
+    <div class="document-preview">
+      <div class="doc-logo">S</div>
+      <div class="doc-lines"><i></i><i></i><i></i></div>
+      <div class="doc-title">CONSTANCIA<br>DE ESTUDIOS</div>
+      <div class="doc-rule"></div>
+      <div class="doc-lines lower"><i></i><i></i><i></i></div>
+      <div class="doc-seal">PDF</div>
+    </div>
+    <div class="steps">
+      <div><b>01</b><span>Solicita en línea</span></div>
+      <div><b>02</b><span>Revisión académica</span></div>
+      <div><b>03</b><span>Descarga tu constancia</span></div>
+    </div>
+  </div>
+</section>
+<section class="benefits" aria-label="Beneficios">
+  <article><span class="benefit-icon">✉</span><div><h2>Seguro</h2><p>Confirma tu identidad con tu correo.</p></div></article>
+  <article><span class="benefit-icon">▤</span><div><h2>Todo en un lugar</h2><p>Consulta el estado de cada solicitud.</p></div></article>
+  <article><span class="benefit-icon">◖</span><div><h2>Accesible</h2><p>Escucha tu constancia desde el navegador.</p></div></article>
+</section>
+{% endblock %}

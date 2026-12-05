@@ -1,0 +1,21 @@
+{% extends "auth.html" %}
+{% block title %}Crear cuenta | SENATI{% endblock %}
+{% block auth_heading %}Comienza tu solicitud{% endblock %}
+{% block auth_description %}Crea una cuenta con tu correo para confirmar tu identidad y hacer seguimiento a tus constancias.{% endblock %}
+{% block auth_content %}
+<h2>Crear cuenta</h2>
+<p class="form-intro">Completa tus datos para continuar.</p>
+<form method="post" class="form-stack">
+  {{ form.hidden_tag() }}
+  {% for field in [form.full_name, form.email, form.password] %}
+    <div class="field">
+      {{ field.label }}
+      {{ field(class_="input", autocomplete="name" if field.name == "full_name" else ("email" if field.name == "email" else "new-password")) }}
+      {% for error in field.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+    </div>
+  {% endfor %}
+  <p class="field-hint">Usa al menos 8 caracteres para tu contraseña.</p>
+  {{ form.submit(class_="button button-primary button-wide") }}
+</form>
+<p class="auth-switch">¿Ya tienes cuenta? <a href="{{ url_for('login') }}">Ingresar</a></p>
+{% endblock %}

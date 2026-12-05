@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Solicitudes | SENATI{% endblock %}
+{% block content %}
+<section class="page-wrap">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">{% if current_user.role == "admin" %}GESTIÓN ACADÉMICA{% else %}ESPACIO DEL ESTUDIANTE{% endif %}</p>
+      <h1>{% if current_user.role == "admin" %}Solicitudes recibidas{% else %}Mis solicitudes{% endif %}</h1>
+      <p class="muted">{% if current_user.role == "admin" %}Revisa y atiende las solicitudes pendientes.{% else %}Consulta el avance de tus constancias de estudios.{% endif %}</p>
+    </div>
+    {% if current_user.role == "student" %}
+      <a class="button button-primary" href="{{ url_for('new_request') }}">＋ Nueva solicitud</a>
+    {% endif %}
+  </div>
+  {% if requests %}
+    <div class="request-list">
+      {% for item in requests %}
+      <a class="request-row" href="{{ url_for('request_detail', request_id=item.id) }}">
+        <div class="request-icon">▤</div>
+        <div class="request-main">
+          <strong>{{ item.program }}</strong>
+          <span>{% if current_user.role == "admin" %}{{ item.full_name }} · {% endif %}Periodo {{ item.academic_period }}</span>
+        </div>
+        <span class="status status-{{ item.status }}">
+          {% if item.status == "pending" %}En revisión{% elif item.status == "approved" %}Aprobada{% else %}Rechazada{% endif %}
+        </span>
+        <span class="row-arrow" aria-hidden="true">→</span>
+      </a>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="empty-state">
+      <div class="empty-icon">▤</div>
+      <h2>{% if current_user.role == "admin" %}Aún no hay solicitudes{% else %}Aún no tienes solicitudes{% endif %}</h2>
+      <p>{% if current_user.role == "admin" %}Cuando un estudiante solicite una constancia, aparecerá aquí.{% else %}Inicia una solicitud para pedir tu constancia de estudios.{% endif %}</p>
+      {% if current_user.role == "student" %}<a class="button button-primary" href="{{ url_for('new_request') }}">Crear solicitud</a>{% endif %}
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

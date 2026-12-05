@@ -1,0 +1,17 @@
+{% extends "auth.html" %}
+{% block title %}{{ title }} | SENATI{% endblock %}
+{% block auth_heading %}{{ title }}{% endblock %}
+{% block auth_description %}Mantén el acceso a tu cuenta actualizado y seguro.{% endblock %}
+{% block auth_content %}
+<h2>{{ title }}</h2>
+<p class="form-intro">{{ intro }}</p>
+<form method="post" class="form-stack">
+  {{ form.hidden_tag() }}
+  <div class="field">
+    {{ form.email.label }}{{ form.email(class_="input", autocomplete="email") }}
+    {% for error in form.email.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+  </div>
+  {{ form.submit(class_="button button-primary button-wide") }}
+</form>
+<p class="auth-switch"><a href="{{ url_for('login') }}">Volver a ingresar</a></p>
+{% endblock %}

@@ -1,0 +1,815 @@
+import hashlib
+import html
+import logging
+import os
+import smtplib
+import textwrap
+from datetime import datetime
+from email.message import EmailMessage
+from email_validator import EmailNotValidError, validate_email
+from io import BytesIO
+from pathlib import Path
+from urllib.parse import quote
+
+import streamlit as st
+from dotenv import load_dotenv
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from streamlit.errors import StreamlitSecretNotFoundError
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from streamlit_store import (
+    create_database_engine,
+    email_tokens,
+    study_requests,
+    users,
+)
+
+
+LOGGER = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+class EmailDeliveryError(Exception):
+    pass
+
+
+def setting(name, default=None):
+    try:
+        value = st.secrets.get(name)
+    except StreamlitSecretNotFoundError:
+        value = None
+    if value is None or value == "":
+        return os.environ.get(name, default)
+    return value
+
+
+@st.cache_resource
+def get_engine(database_url):
+    return create_database_engine(database_url)
+
+
+def normalized_email(value):
+    return validate_email(value.strip(), check_deliverability=False).normalized.lower()
+
+
+def token_serializer():
+    secret_key = setting("SECRET_KEY")
+    if not secret_key or secret_key == "replace-with-a-long-random-secret":
+        raise EmailDeliveryError("Configura una SECRET_KEY segura.")
+    return URLSafeTimedSerializer(secret_key)
+
+
+def create_action_token(engine, email, purpose):
+    serializer = token_serializer()
+    token = serializer.dumps(email, salt="senati-{}".format(purpose))
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with engine.begin() as connection:
+        connection.execute(
+            delete(email_tokens).where(
+                email_tokens.c.email == email,
+                email_tokens.c.purpose == purpose,
+            )
+        )
+        connection.execute(
+            insert(email_tokens).values(
+                token_hash=digest,
+                email=email,
+                purpose=purpose,
+            )
+        )
+    return token
+
+
+def decode_action_token(token, purpose, max_age):
+    try:
+        email = token_serializer().loads(
+            token,
+            salt="senati-{}".format(purpose),
+            max_age=max_age,
+        )
+    except (BadSignature, SignatureExpired, EmailDeliveryError):
+        return None
+    return email if isinstance(email, str) else None
+
+
+def token_is_active(engine, token, email, purpose):
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                select(email_tokens.c.token_hash).where(
+                    email_tokens.c.token_hash == digest,
+                    email_tokens.c.email == email,
+                    email_tokens.c.purpose == purpose,
+                )
+            ).first()
+            is not None
+        )
+
+
+def send_email(recipient, subject, body):
+    smtp_host = setting("SMTP_HOST", "")
+    mail_from = setting("MAIL_FROM", "")
+    if not smtp_host or not mail_from:
+        raise EmailDeliveryError("Configura SMTP_HOST y MAIL_FROM.")
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = mail_from
+    message["To"] = recipient
+    message.set_content(body)
+    try:
+        smtp_port = int(setting("SMTP_PORT", 587))
+    except (TypeError, ValueError) as error:
+        raise EmailDeliveryError("SMTP_PORT debe ser un número válido.") from error
+    if not 1 <= smtp_port <= 65535:
+        raise EmailDeliveryError("SMTP_PORT debe estar entre 1 y 65535.")
+    try:
+        with smtplib.SMTP(
+            smtp_host,
+            smtp_port,
+            timeout=15,
+        ) as server:
+            if str(setting("SMTP_USE_TLS", "true")).lower() == "true":
+                server.starttls()
+            username = setting("SMTP_USERNAME", "")
+            if username:
+                server.login(username, setting("SMTP_PASSWORD", ""))
+            server.send_message(message)
+    except (OSError, smtplib.SMTPException) as error:
+        raise EmailDeliveryError("No se pudo entregar el correo.") from error
+
+
+def send_action_email(engine, user, purpose):
+    base_url = str(setting("PUBLIC_BASE_URL", "")).rstrip("/")
+    if not base_url:
+        raise EmailDeliveryError("Configura PUBLIC_BASE_URL con la URL de esta aplicación.")
+    token = create_action_token(engine, user["email"], purpose)
+    if purpose == "verify":
+        subject = "Verifica tu correo - Constancias SENATI"
+        path = "/?verify="
+        message = (
+            "Hola {},\n\nVerifica tu correo para activar tu cuenta:\n{}\n\n"
+            "El enlace vence en 24 horas."
+        )
+    else:
+        subject = "Recuperación de contraseña - Constancias SENATI"
+        path = "/?reset="
+        message = (
+            "Hola {},\n\nSolicitaste cambiar tu contraseña. Usa este enlace:\n{}\n\n"
+            "El enlace vence en una hora. Si no solicitaste el cambio, ignora este "
+            "mensaje."
+        )
+    action_url = "{}{}{}".format(base_url, path, quote(token, safe=""))
+    send_email(
+        user["email"],
+        subject,
+        message.format(user["full_name"], action_url),
+    )
+
+
+def verify_action_token(engine, token):
+    email = decode_action_token(token, "verify", 24 * 60 * 60)
+    if not email:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with engine.begin() as connection:
+        active = connection.execute(
+            select(email_tokens.c.token_hash).where(
+                email_tokens.c.token_hash == digest,
+                email_tokens.c.email == email,
+                email_tokens.c.purpose == "verify",
+            )
+        ).first()
+        if not active:
+            return False
+        connection.execute(
+            delete(email_tokens).where(email_tokens.c.token_hash == digest)
+        )
+        updated_user = connection.execute(
+            update(users).where(users.c.email == email).values(verified=True)
+        )
+        if updated_user.rowcount != 1:
+            return False
+    return True
+
+
+def reset_password_with_token(engine, token, password):
+    email = decode_action_token(token, "reset", 60 * 60)
+    if not email:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with engine.begin() as connection:
+        active = connection.execute(
+            select(email_tokens.c.token_hash).where(
+                email_tokens.c.token_hash == digest,
+                email_tokens.c.email == email,
+                email_tokens.c.purpose == "reset",
+            )
+        ).first()
+        if not active:
+            return False
+        connection.execute(
+            delete(email_tokens).where(email_tokens.c.token_hash == digest)
+        )
+        connection.execute(
+            update(users)
+            .where(users.c.email == email)
+            .values(password_hash=generate_password_hash(password))
+        )
+    return True
+
+
+def bootstrap_admin(engine):
+    email = setting("ADMIN_EMAIL", "")
+    password = setting("ADMIN_PASSWORD", "")
+    if not email or not password:
+        with engine.connect() as connection:
+            return (
+                connection.execute(
+                    select(users.c.id).where(users.c.role == "admin").limit(1)
+                ).first()
+                is not None
+            )
+    normalized = normalized_email(email)
+    with engine.begin() as connection:
+        account = connection.execute(
+            select(users.c.id, users.c.role).where(users.c.email == normalized)
+        ).first()
+        if account is None:
+            connection.execute(
+                insert(users).values(
+                    full_name=setting("ADMIN_NAME", "Administrador SENATI"),
+                    email=normalized,
+                    password_hash=generate_password_hash(password),
+                    verified=True,
+                    role="admin",
+                )
+            )
+        elif account.role != "admin":
+            connection.execute(
+                update(users)
+                .where(users.c.id == account.id)
+                .values(
+                    password_hash=generate_password_hash(password),
+                    verified=True,
+                    role="admin",
+                )
+            )
+    return True
+
+
+def fetch_user(engine, user_id):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(users).where(users.c.id == user_id)
+        ).mappings().first()
+
+
+def set_notice(level, message):
+    st.session_state["notice"] = (level, message)
+
+
+def show_notice():
+    notice = st.session_state.pop("notice", None)
+    if notice:
+        level, message = notice
+        getattr(st, level)(message)
+
+
+def render_verify_query(engine):
+    token = st.query_params.get("verify")
+    if not token:
+        return
+    if verify_action_token(engine, token):
+        set_notice("success", "Correo verificado. Ya puedes ingresar.")
+    else:
+        set_notice("error", "El enlace no es válido, venció o ya fue utilizado.")
+    del st.query_params["verify"]
+
+
+def render_reset_query(engine):
+    token = st.query_params.get("reset")
+    if not token:
+        return False
+    email = decode_action_token(token, "reset", 60 * 60)
+    if not email or not token_is_active(engine, token, email, "reset"):
+        st.error("El enlace de recuperación no es válido o venció.")
+        if st.button("Volver al inicio de sesión"):
+            del st.query_params["reset"]
+            st.rerun()
+        return True
+
+    st.title("Crear una nueva contraseña")
+    st.caption("El enlace es de un solo uso y vence en una hora.")
+    with st.form("reset_password_form"):
+        password = st.text_input("Nueva contraseña", type="password", max_chars=128)
+        confirmation = st.text_input("Confirmar contraseña", type="password", max_chars=128)
+        submitted = st.form_submit_button("Actualizar contraseña")
+    if submitted:
+        if len(password) < 8:
+            st.error("La contraseña debe tener al menos 8 caracteres.")
+        elif password != confirmation:
+            st.error("Las contraseñas no coinciden.")
+        elif reset_password_with_token(engine, token, password):
+            del st.query_params["reset"]
+            set_notice("success", "Contraseña actualizada. Ya puedes ingresar.")
+            st.rerun()
+        else:
+            st.error("El enlace ya no es válido. Solicita uno nuevo.")
+    return True
+
+
+def render_registration(engine):
+    with st.form("register_form", clear_on_submit=False):
+        name = st.text_input("Nombres y apellidos", max_chars=120)
+        email = st.text_input("Correo electrónico", max_chars=320)
+        password = st.text_input("Contraseña", type="password", max_chars=128)
+        submitted = st.form_submit_button("Crear cuenta", use_container_width=True)
+    if not submitted:
+        return
+    if not name.strip() or len(password) < 8:
+        st.error("Completa tu nombre y usa una contraseña de al menos 8 caracteres.")
+        return
+    try:
+        email = normalized_email(email)
+    except EmailNotValidError as error:
+        st.error("Ingresa un correo válido: {}".format(error))
+        return
+
+    with engine.connect() as connection:
+        existing = connection.execute(
+            select(users).where(users.c.email == email)
+        ).mappings().first()
+    if existing:
+        if not existing["verified"]:
+            st.warning("La cuenta ya existe y falta verificarla. Usa «Reenviar verificación».")
+        else:
+            st.error("Ese correo ya tiene una cuenta.")
+        return
+    try:
+        with engine.begin() as connection:
+            result = connection.execute(
+                insert(users).values(
+                    full_name=name.strip(),
+                    email=email,
+                    password_hash=generate_password_hash(password),
+                    verified=False,
+                    role="student",
+                )
+            )
+            user_id = result.inserted_primary_key[0]
+            user = connection.execute(
+                select(users).where(users.c.id == user_id)
+            ).mappings().one()
+    except IntegrityError:
+        st.error("No se pudo crear la cuenta. Comprueba si el correo ya está registrado.")
+        return
+
+    try:
+        send_action_email(engine, user, "verify")
+        st.success("Cuenta creada. Revisa tu correo para verificarla.")
+    except EmailDeliveryError as error:
+        LOGGER.exception("No se pudo enviar la verificación")
+        st.error(
+            "La cuenta se creó, pero no se pudo enviar el correo. {} "
+            "Configura SMTP y usa «Reenviar verificación».".format(error)
+        )
+
+
+def render_login(engine):
+    with st.form("login_form"):
+        email = st.text_input("Correo electrónico", key="login_email")
+        password = st.text_input(
+            "Contraseña", type="password", max_chars=128, key="login_password"
+        )
+        submitted = st.form_submit_button("Ingresar", use_container_width=True)
+    if not submitted:
+        return
+    try:
+        email = normalized_email(email)
+    except EmailNotValidError:
+        st.error("Correo o contraseña incorrectos.")
+        return
+    with engine.connect() as connection:
+        user = connection.execute(
+            select(users).where(users.c.email == email)
+        ).mappings().first()
+    if not user or not check_password_hash(user["password_hash"], password):
+        st.error("Correo o contraseña incorrectos.")
+    elif not user["verified"]:
+        st.warning("Verifica tu correo antes de ingresar.")
+    else:
+        st.session_state["user_id"] = user["id"]
+        st.rerun()
+
+
+def render_resend_verification(engine):
+    with st.form("resend_verification_form"):
+        email = st.text_input("Correo de tu cuenta", max_chars=320)
+        submitted = st.form_submit_button("Enviar enlace", use_container_width=True)
+    if not submitted:
+        return
+    try:
+        email = normalized_email(email)
+    except EmailNotValidError:
+        st.info("Si hay una cuenta pendiente con ese correo, recibirás un enlace.")
+        return
+    with engine.connect() as connection:
+        user = connection.execute(
+            select(users).where(users.c.email == email)
+        ).mappings().first()
+    if user and not user["verified"]:
+        try:
+            send_action_email(engine, user, "verify")
+        except EmailDeliveryError as error:
+            LOGGER.exception("No se pudo reenviar la verificación")
+            st.error("No se pudo enviar el correo. {}".format(error))
+            return
+    st.info("Si la cuenta está pendiente, enviaremos un nuevo enlace.")
+
+
+def render_password_recovery(engine):
+    with st.form("forgot_password_form"):
+        email = st.text_input("Correo de tu cuenta", max_chars=320)
+        submitted = st.form_submit_button("Enviar instrucciones", use_container_width=True)
+    if not submitted:
+        return
+    try:
+        email = normalized_email(email)
+    except EmailNotValidError:
+        st.info("Si existe una cuenta verificada, recibirás instrucciones.")
+        return
+    with engine.connect() as connection:
+        user = connection.execute(
+            select(users).where(users.c.email == email, users.c.verified.is_(True))
+        ).mappings().first()
+    if user:
+        try:
+            send_action_email(engine, user, "reset")
+        except EmailDeliveryError as error:
+            LOGGER.exception("No se pudo enviar la recuperación")
+            st.error("No se pudo enviar el correo. {}".format(error))
+            return
+    st.info("Si existe una cuenta verificada, recibirás instrucciones.")
+
+
+def render_guest_page(engine):
+    st.title("Constancias de estudios")
+    st.write(
+        "Solicita y consulta tus constancias de forma sencilla. "
+        "Verifica tu identidad por correo y descarga el documento aprobado en PDF."
+    )
+    st.info("Crea una cuenta o ingresa para comenzar.")
+    login_tab, register_tab, resend_tab, recovery_tab = st.tabs(
+        ["Ingresar", "Crear cuenta", "Reenviar verificación", "Recuperar contraseña"]
+    )
+    with login_tab:
+        st.subheader("Ingresar")
+        render_login(engine)
+    with register_tab:
+        st.subheader("Crear cuenta")
+        render_registration(engine)
+    with resend_tab:
+        st.subheader("Reenviar verificación")
+        render_resend_verification(engine)
+    with recovery_tab:
+        st.subheader("Recuperar contraseña")
+        render_password_recovery(engine)
+
+
+def build_certificate_pdf(record):
+    output = BytesIO()
+    document = canvas.Canvas(output, pagesize=A4)
+    width, height = A4
+    document.setTitle("Constancia de estudios {}".format(record["certificate_number"]))
+    document.setFont("Helvetica-Bold", 18)
+    document.drawCentredString(width / 2, height - 90, "SENATI")
+    document.setFont("Helvetica-Bold", 16)
+    document.drawCentredString(width / 2, height - 135, "CONSTANCIA DE ESTUDIOS")
+    y = height - 200
+    paragraphs = (
+        ("Se deja constancia que:", False),
+        (record["full_name"], True),
+        ("Código de estudiante: {}".format(record["student_code"]), False),
+        ("Carrera o programa: {}".format(record["program"]), False),
+        ("Periodo académico: {}".format(record["academic_period"]), False),
+        ("Motivo: {}".format(record["purpose"]), False),
+    )
+    for text, bold in paragraphs:
+        document.setFont("Helvetica-Bold" if bold else "Helvetica", 12)
+        for line in textwrap.wrap(str(text), width=82) or [""]:
+            document.drawString(72, y, line)
+            y -= 18
+        y -= 12
+    document.setFont("Helvetica-Bold", 11)
+    document.drawString(
+        72,
+        y - 10,
+        "Número de constancia: {}".format(record["certificate_number"]),
+    )
+    document.setFont("Helvetica", 9)
+    document.drawString(72, 65, "Documento emitido por el sistema de constancias de estudios.")
+    document.drawString(72, 50, "Verifique su autenticidad con el número de constancia indicado.")
+    document.save()
+    output.seek(0)
+    return output.getvalue()
+
+
+def render_audio(text):
+    escaped_text = html.escape(text, quote=True)
+    component_html = """
+    <div data-speech-text="{text}" style="display:flex;gap:8px;align-items:center;font-family:sans-serif">
+      <button type="button" class="play">▶ Escuchar constancia</button>
+      <button type="button" class="stop">■ Detener</button>
+      <span class="status" aria-live="polite"></span>
+    </div>
+    <script>
+      const root = document.currentScript.previousElementSibling;
+      const text = root.dataset.speechText;
+      root.querySelector(".play").addEventListener("click", () => {{
+        if (!("speechSynthesis" in window)) {{
+          root.querySelector(".status").textContent = "La lectura en voz no está disponible en este navegador.";
+          return;
+        }}
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = "es-PE";
+        window.speechSynthesis.speak(utterance);
+      }});
+      root.querySelector(".stop").addEventListener("click", () => window.speechSynthesis.cancel());
+    </script>
+    """.format(text=escaped_text)
+    st.components.v1.html(component_html, height=48)
+
+
+def request_status_label(status):
+    return {
+        "pending": "En revisión",
+        "approved": "Aprobada",
+        "rejected": "Rechazada",
+    }.get(status, status)
+
+
+def send_request_notification(user):
+    send_email(
+        user["email"],
+        "Solicitud recibida - Constancias SENATI",
+        "Hola {},\n\nRecibimos tu solicitud de constancia. "
+        "Puedes consultar su estado en tu cuenta.".format(user["full_name"]),
+    )
+
+
+def render_student_requests(engine, user):
+    with engine.connect() as connection:
+        records = connection.execute(
+            select(study_requests)
+            .where(study_requests.c.user_id == user["id"])
+            .order_by(study_requests.c.created_at.desc())
+        ).mappings().all()
+    st.subheader("Mis solicitudes")
+    if not records:
+        st.info("Aún no tienes solicitudes. Usa «Nueva solicitud» para iniciar un trámite.")
+        return
+    for record in records:
+        title = "{} · {} · {}".format(
+            request_status_label(record["status"]),
+            record["program"],
+            record["academic_period"],
+        )
+        with st.expander(title):
+            st.write("**Código de estudiante:** {}".format(record["student_code"]))
+            st.write("**Motivo:** {}".format(record["purpose"]))
+            st.write("**Estado:** {}".format(request_status_label(record["status"])))
+            if record["admin_note"]:
+                st.write("**Observación:** {}".format(record["admin_note"]))
+            if record["status"] == "approved":
+                pdf = build_certificate_pdf(
+                    {
+                        **record,
+                        "full_name": user["full_name"],
+                    }
+                )
+                st.download_button(
+                    "Descargar constancia PDF",
+                    data=pdf,
+                    file_name="constancia-{}.pdf".format(record["certificate_number"]),
+                    mime="application/pdf",
+                    key="download_{}".format(record["id"]),
+                )
+                render_audio(
+                    "{}. Constancia de estudios. Código de estudiante {}. Carrera {}. "
+                    "Periodo académico {}. Número de constancia {}.".format(
+                        user["full_name"],
+                        record["student_code"],
+                        record["program"],
+                        record["academic_period"],
+                        record["certificate_number"],
+                    )
+                )
+
+
+def render_new_request(engine, user):
+    st.subheader("Nueva solicitud")
+    with st.form("new_request_form"):
+        student_code = st.text_input("Código de estudiante", max_chars=40)
+        program = st.text_input("Carrera o programa", max_chars=120)
+        academic_period = st.text_input("Periodo académico", max_chars=80)
+        purpose = st.text_area("Motivo de la solicitud", max_chars=500)
+        submitted = st.form_submit_button("Enviar solicitud", use_container_width=True)
+    if not submitted:
+        return
+    values = (student_code.strip(), program.strip(), academic_period.strip(), purpose.strip())
+    if not all(values):
+        st.error("Completa todos los campos antes de enviar.")
+        return
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                insert(study_requests).values(
+                    user_id=user["id"],
+                    student_code=values[0],
+                    program=values[1],
+                    academic_period=values[2],
+                    purpose=values[3],
+                )
+            )
+    except IntegrityError:
+        st.error("No se pudo guardar la solicitud. Inténtalo nuevamente.")
+        return
+    try:
+        send_request_notification(user)
+        st.success("Solicitud enviada. Te avisaremos por correo cuando avance.")
+    except EmailDeliveryError as error:
+        LOGGER.exception("No se pudo notificar la nueva solicitud")
+        st.warning("La solicitud se guardó, pero no se envió el correo. {}".format(error))
+
+
+def fetch_admin_requests(engine):
+    with engine.connect() as connection:
+        return connection.execute(
+            select(
+                study_requests,
+                users.c.full_name,
+                users.c.email,
+            )
+            .join(users, users.c.id == study_requests.c.user_id)
+            .order_by(
+                case((study_requests.c.status == "pending", 0), else_=1),
+                study_requests.c.created_at.desc(),
+            )
+        ).mappings().all()
+
+
+def render_admin_requests(engine, admin):
+    st.subheader("Solicitudes recibidas")
+    records = fetch_admin_requests(engine)
+    if not records:
+        st.info("Aún no hay solicitudes.")
+        return
+    for record in records:
+        title = "{} · {} · {}".format(
+            request_status_label(record["status"]),
+            record["full_name"],
+            record["program"],
+        )
+        with st.expander(title):
+            st.write("**Correo:** {}".format(record["email"]))
+            st.write("**Código de estudiante:** {}".format(record["student_code"]))
+            st.write("**Periodo académico:** {}".format(record["academic_period"]))
+            st.write("**Motivo:** {}".format(record["purpose"]))
+            if record["status"] == "pending":
+                with st.form("review_{}".format(record["id"])):
+                    note = st.text_area("Observación", max_chars=500)
+                    approve = st.form_submit_button("Aprobar y emitir")
+                    reject = st.form_submit_button("Rechazar")
+                if approve or reject:
+                    decision = "approved" if approve else "rejected"
+                    certificate_number = (
+                        "SENATI-{}-{:06d}".format(datetime.now().year, record["id"])
+                        if approve
+                        else None
+                    )
+                    with engine.begin() as connection:
+                        result = connection.execute(
+                            update(study_requests)
+                            .where(
+                                study_requests.c.id == record["id"],
+                                study_requests.c.status == "pending",
+                            )
+                            .values(
+                                status=decision,
+                                admin_note=note.strip(),
+                                certificate_number=certificate_number,
+                                reviewed_by=admin["id"],
+                                updated_at=func.current_timestamp(),
+                            )
+                        )
+                    if result.rowcount != 1:
+                        set_notice("warning", "Otro administrador ya atendió esta solicitud.")
+                        st.rerun()
+                    subject = (
+                        "Constancia aprobada - SENATI"
+                        if approve
+                        else "Actualización de solicitud - SENATI"
+                    )
+                    body = (
+                        "Hola {},\n\nTu solicitud fue aprobada. Número: {}."
+                        if approve
+                        else "Hola {},\n\nTu solicitud fue rechazada. Observación: {}"
+                    ).format(
+                        record["full_name"],
+                        certificate_number if approve else (note.strip() or "Sin observaciones."),
+                    )
+                    try:
+                        send_email(record["email"], subject, body)
+                        set_notice("success", "Decisión guardada y estudiante notificado.")
+                    except EmailDeliveryError as error:
+                        LOGGER.exception("No se pudo notificar la decisión")
+                        set_notice(
+                            "warning",
+                            "La decisión se guardó, pero no se envió el correo. {}".format(error),
+                        )
+                    st.rerun()
+            elif record["status"] == "approved":
+                st.write("**Número de constancia:** {}".format(record["certificate_number"]))
+                pdf = build_certificate_pdf(record)
+                st.download_button(
+                    "Descargar PDF",
+                    data=pdf,
+                    file_name="constancia-{}.pdf".format(record["certificate_number"]),
+                    mime="application/pdf",
+                    key="admin_download_{}".format(record["id"]),
+                )
+
+
+def render_signed_in_page(engine, user):
+    st.sidebar.title("SENATI")
+    st.sidebar.caption("Constancias de estudios")
+    st.sidebar.write("Hola, {}".format(user["full_name"]))
+    options = ["Mis solicitudes", "Nueva solicitud"]
+    if user["role"] == "admin":
+        options = ["Solicitudes recibidas"]
+    page = st.sidebar.radio("Menú", options)
+    if st.sidebar.button("Cerrar sesión", use_container_width=True):
+        st.session_state.pop("user_id", None)
+        st.rerun()
+    st.title("Gestión de constancias")
+    if user["role"] == "admin":
+        render_admin_requests(engine, user)
+    elif page == "Nueva solicitud":
+        render_new_request(engine, user)
+    else:
+        render_student_requests(engine, user)
+
+
+def main():
+    st.set_page_config(
+        page_title="Constancias SENATI",
+        page_icon="📄",
+        layout="centered",
+    )
+    database_url = setting("DATABASE_URL", "")
+    try:
+        engine = get_engine(database_url or None)
+        has_admin_config = bootstrap_admin(engine)
+    except EmailNotValidError:
+        st.error("ADMIN_EMAIL debe ser una dirección de correo válida.")
+        st.stop()
+    except (SQLAlchemyError, OSError, ValueError):
+        st.error(
+            "No se pudo inicializar la base de datos. Revisa DATABASE_URL y sus credenciales."
+        )
+        st.stop()
+
+    if engine.dialect.name == "sqlite":
+        st.warning(
+            "Estás usando SQLite local. Para Streamlit Cloud, configura DATABASE_URL "
+            "con una base PostgreSQL persistente; el disco local de la nube no es permanente."
+        )
+    if not has_admin_config:
+        st.warning(
+            "Aún no hay administrador inicial. Configura ADMIN_EMAIL, ADMIN_PASSWORD "
+            "y ADMIN_NAME en .env o en los Secrets de Streamlit Cloud."
+        )
+
+    render_verify_query(engine)
+    show_notice()
+    if render_reset_query(engine):
+        return
+
+    user_id = st.session_state.get("user_id")
+    user = fetch_user(engine, user_id) if user_id else None
+    if user is None:
+        st.session_state.pop("user_id", None)
+        render_guest_page(engine)
+    else:
+        render_signed_in_page(engine, user)
+
+
+if __name__ == "__main__":
+    main()

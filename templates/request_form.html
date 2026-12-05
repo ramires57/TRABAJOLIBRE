@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Nueva solicitud | SENATI{% endblock %}
+{% block content %}
+<section class="page-wrap narrow">
+  <a class="back-link" href="{{ url_for('dashboard') }}">← Volver a mis solicitudes</a>
+  <div class="page-heading compact">
+    <div><p class="eyebrow">NUEVO TRÁMITE</p><h1>Solicitar constancia</h1><p class="muted">Ingresa los datos tal como aparecen en tu registro académico.</p></div>
+  </div>
+  <form method="post" class="card-form">
+    {{ form.hidden_tag() }}
+    {% for field in [form.student_code, form.program, form.academic_period, form.purpose] %}
+      <div class="field">
+        {{ field.label }}
+        {% if field.name == "purpose" %}{{ field(class_="input textarea", rows="4") }}{% else %}{{ field(class_="input") }}{% endif %}
+        {% for error in field.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+      </div>
+    {% endfor %}
+    <div class="form-actions"><a class="button button-quiet" href="{{ url_for('dashboard') }}">Cancelar</a>{{ form.submit(class_="button button-primary") }}</div>
+  </form>
+</section>
+{% endblock %}
