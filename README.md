@@ -35,6 +35,7 @@ No subas `.env` ni `.streamlit/secrets.toml` al repositorio; están excluidos po
 ## Funcionalidad
 
 - Registro de estudiantes y enlaces de verificación por correo de un solo uso.
+- Acceso y registro en una sola pantalla oscura con acentos azul eléctrico; la recuperación aparece justo debajo del campo de contraseña.
 - Recuperación de contraseña por correo, con vencimiento y uso único.
 - Solicitudes y revisión por administradores; notificaciones SMTP de cambios.
 - Descarga de constancias aprobadas en PDF y lectura en voz del navegador.

@@ -347,7 +347,12 @@ def render_registration(engine):
         ).mappings().first()
     if existing:
         if not existing["verified"]:
-            st.warning("La cuenta ya existe y falta verificarla. Usa «Reenviar verificación».")
+            st.session_state["auth_view"] = "resend"
+            set_notice(
+                "warning",
+                "La cuenta ya existe y falta verificarla. Solicita otro enlace.",
+            )
+            st.rerun()
         else:
             st.error("Ese correo ya tiene una cuenta.")
         return
@@ -372,13 +377,18 @@ def render_registration(engine):
 
     try:
         send_action_email(engine, user, "verify")
-        st.success("Cuenta creada. Revisa tu correo para verificarla.")
+        st.session_state["auth_view"] = "login"
+        set_notice("success", "Cuenta creada. Revisa tu correo para verificarla.")
+        st.rerun()
     except EmailDeliveryError as error:
         LOGGER.exception("No se pudo enviar la verificación")
-        st.error(
+        st.session_state["auth_view"] = "resend"
+        set_notice(
+            "error",
             "La cuenta se creó, pero no se pudo enviar el correo. {} "
-            "Configura SMTP y usa «Reenviar verificación».".format(error)
+            "Configura SMTP y solicita el enlace nuevamente.".format(error),
         )
+        st.rerun()
 
 
 def render_login(engine):
@@ -387,7 +397,16 @@ def render_login(engine):
         password = st.text_input(
             "Contraseña", type="password", max_chars=128, key="login_password"
         )
+        recover = st.form_submit_button(
+            "¿Olvidaste tu contraseña?",
+            key="open_recovery",
+            use_container_width=True,
+        )
         submitted = st.form_submit_button("Ingresar", use_container_width=True)
+    if recover:
+        st.session_state["auth_view"] = "recovery"
+        st.rerun()
+        return
     if not submitted:
         return
     try:
@@ -402,7 +421,9 @@ def render_login(engine):
     if not user or not check_password_hash(user["password_hash"], password):
         st.error("Correo o contraseña incorrectos.")
     elif not user["verified"]:
-        st.warning("Verifica tu correo antes de ingresar.")
+        st.session_state["auth_view"] = "resend"
+        set_notice("warning", "Verifica tu correo antes de ingresar.")
+        st.rerun()
     else:
         st.session_state["user_id"] = user["id"]
         st.rerun()
@@ -459,27 +480,58 @@ def render_password_recovery(engine):
 
 
 def render_guest_page(engine):
-    st.title("Constancias de estudios")
-    st.write(
-        "Solicita y consulta tus constancias de forma sencilla. "
-        "Verifica tu identidad por correo y descarga el documento aprobado en PDF."
-    )
-    st.info("Crea una cuenta o ingresa para comenzar.")
-    login_tab, register_tab, resend_tab, recovery_tab = st.tabs(
-        ["Ingresar", "Crear cuenta", "Reenviar verificación", "Recuperar contraseña"]
-    )
-    with login_tab:
-        st.subheader("Ingresar")
-        render_login(engine)
-    with register_tab:
-        st.subheader("Crear cuenta")
-        render_registration(engine)
-    with resend_tab:
-        st.subheader("Reenviar verificación")
-        render_resend_verification(engine)
-    with recovery_tab:
-        st.subheader("Recuperar contraseña")
-        render_password_recovery(engine)
+    info_column, auth_column = st.columns([1.1, 0.9], gap="large")
+    with info_column:
+        st.markdown('<div class="auth-kicker">SENATI · SERVICIOS ACADÉMICOS</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="auth-hero">Constancias<br><span>sin vueltas.</span></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="auth-description">Solicita, sigue y descarga tus constancias '
+            'de estudios desde un solo lugar.</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="auth-feature"><span>01</span> Verificación segura por correo</div>'
+            '<div class="auth-feature"><span>02</span> Seguimiento de tu solicitud</div>'
+            '<div class="auth-feature"><span>03</span> Constancia PDF y lectura accesible</div>',
+            unsafe_allow_html=True,
+        )
+
+    with auth_column:
+        with st.container(border=True):
+            view = st.session_state.get("auth_view", "login")
+            if view == "register":
+                st.markdown("### Crear cuenta")
+                st.caption("Registra tu correo para empezar.")
+                render_registration(engine)
+                st.markdown('<div class="auth-switch-label">¿Ya tienes cuenta?</div>', unsafe_allow_html=True)
+                if st.button("Volver a ingresar", key="show_login", use_container_width=True):
+                    st.session_state["auth_view"] = "login"
+                    st.rerun()
+            elif view == "recovery":
+                st.markdown("### Recuperar contraseña")
+                st.caption("Te enviaremos un enlace a tu correo.")
+                render_password_recovery(engine)
+                if st.button("Volver a ingresar", key="recovery_back", use_container_width=True):
+                    st.session_state["auth_view"] = "login"
+                    st.rerun()
+            elif view == "resend":
+                st.markdown("### Verifica tu correo")
+                st.caption("Solicita un nuevo enlace de verificación.")
+                render_resend_verification(engine)
+                if st.button("Volver a ingresar", key="resend_back", use_container_width=True):
+                    st.session_state["auth_view"] = "login"
+                    st.rerun()
+            else:
+                st.markdown("### Iniciar sesión")
+                st.caption("Ingresa con el correo y la contraseña de tu cuenta.")
+                render_login(engine)
+                st.markdown('<div class="auth-switch-label">¿Eres nuevo?</div>', unsafe_allow_html=True)
+                if st.button("Crear una cuenta", key="show_register", use_container_width=True):
+                    st.session_state["auth_view"] = "register"
+                    st.rerun()
 
 
 def build_certificate_pdf(record):
@@ -767,12 +819,133 @@ def render_signed_in_page(engine, user):
         render_student_requests(engine, user)
 
 
+def apply_theme():
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background:
+                radial-gradient(circle at 12% 18%, rgba(22, 140, 255, .18), transparent 31%),
+                radial-gradient(circle at 92% 78%, rgba(0, 204, 255, .08), transparent 27%),
+                #070a10;
+            color: #e8f2ff;
+        }
+        [data-testid="stHeader"] { background: rgba(7, 10, 16, .82); }
+        [data-testid="stSidebar"] {
+            background: #090e17;
+            border-right: 1px solid rgba(53, 142, 255, .2);
+        }
+        .main .block-container { max-width: 1120px; padding-top: 2.4rem; }
+        h1, h2, h3 { color: #f3f8ff; letter-spacing: -.025em; }
+        .auth-kicker {
+            margin: 3.4rem 0 1.1rem;
+            color: #58b4ff;
+            font-size: .75rem;
+            font-weight: 800;
+            letter-spacing: .16em;
+        }
+        .auth-hero {
+            color: #f5f9ff;
+            font-size: clamp(2.8rem, 6vw, 4.7rem);
+            font-weight: 800;
+            line-height: 1.02;
+            letter-spacing: -.06em;
+        }
+        .auth-hero span {
+            color: #278fff;
+            text-shadow: 0 0 32px rgba(39, 143, 255, .32);
+        }
+        .auth-description {
+            max-width: 30rem;
+            margin: 1.4rem 0 2.2rem;
+            color: #a4b4c9;
+            font-size: 1.05rem;
+            line-height: 1.7;
+        }
+        .auth-feature {
+            margin: .85rem 0;
+            color: #c3d0e1;
+            font-size: .92rem;
+        }
+        .auth-feature span {
+            margin-right: .8rem;
+            color: #55b3ff;
+            font-weight: 800;
+        }
+        .auth-switch-label {
+            margin: 1.2rem 0 .45rem;
+            color: #95a8c0;
+            font-size: .85rem;
+            text-align: center;
+        }
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            border: 1px solid rgba(78, 150, 255, .25);
+            border-radius: 20px;
+            background: rgba(13, 20, 32, .94);
+            box-shadow: 0 20px 70px rgba(0, 0, 0, .35), 0 0 35px rgba(0, 119, 255, .08);
+        }
+        [data-testid="stTextInput"] input,
+        [data-testid="stTextArea"] textarea {
+            color: #eff7ff;
+            border: 1px solid #26354a;
+            border-radius: 10px;
+            background: #080d15;
+        }
+        [data-testid="stTextInput"] input:focus,
+        [data-testid="stTextArea"] textarea:focus {
+            border-color: #168cff;
+            box-shadow: 0 0 0 1px #168cff, 0 0 18px rgba(22, 140, 255, .16);
+        }
+        .stButton button, .stFormSubmitButton button {
+            min-height: 2.75rem;
+            color: #eaf5ff;
+            border: 1px solid #28415f;
+            border-radius: 10px;
+            background: #101a28;
+            transition: .18s ease;
+        }
+        .stButton button:hover, .stFormSubmitButton button:hover {
+            color: #fff;
+            border-color: #168cff;
+            background: #12243a;
+            box-shadow: 0 0 18px rgba(22, 140, 255, .18);
+        }
+        [data-testid="stAlert"] {
+            color: #dceaff;
+            border: 1px solid rgba(43, 139, 255, .28);
+            border-left: 3px solid #168cff;
+            border-radius: 10px;
+            background: #0c1420;
+        }
+        [data-testid="stAlert"] p { color: #dceaff; }
+        [data-testid="stMetric"] {
+            padding: 1rem;
+            border: 1px solid rgba(78, 150, 255, .2);
+            border-radius: 14px;
+            background: #0d1420;
+        }
+        [data-testid="stExpander"] {
+            border: 1px solid #202f43;
+            border-radius: 12px;
+            background: #0c121c;
+        }
+        @media (max-width: 760px) {
+            .auth-kicker { margin-top: 1rem; }
+            .auth-description { margin-bottom: 1.3rem; }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def main():
     st.set_page_config(
         page_title="Constancias SENATI",
         page_icon="📄",
         layout="centered",
     )
+    apply_theme()
     database_url = setting("DATABASE_URL", "")
     try:
         engine = get_engine(database_url or None)
