@@ -315,7 +315,7 @@ def create_app(test_config=None):
     @login_required
     def dashboard():
         user = get_current_user()
-        if user["role"] == "admin":
+        if is_staff(user):
             requests = get_db().execute(
                 """SELECT r.*, u.full_name, u.email FROM study_requests r
                    JOIN users u ON u.id = r.user_id
@@ -439,7 +439,7 @@ def create_app(test_config=None):
     def download_certificate(request_id):
         record = get_request_or_404(request_id)
         user = get_current_user()
-        if user["role"] != "admin" and record["user_id"] != user["id"]:
+        if not is_staff(user) and record["user_id"] != user["id"]:
             abort(403)
         if record["status"] != "approved":
             abort(404)
@@ -499,7 +499,8 @@ def init_db():
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             verified INTEGER NOT NULL DEFAULT 0,
-            role TEXT NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'admin')),
+            role TEXT NOT NULL DEFAULT 'student'
+                CHECK (role IN ('student', 'admin', 'professor')),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS study_requests (
@@ -514,6 +515,7 @@ def init_db():
             admin_note TEXT NOT NULL DEFAULT '',
             certificate_number TEXT UNIQUE,
             reviewed_by INTEGER REFERENCES users(id),
+            viewed_at TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
@@ -536,6 +538,10 @@ def get_current_user():
     if user_id is None:
         return None
     return get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+
+def is_staff(user):
+    return user["role"] in ("admin", "professor")
 
 
 def login_required(view):
@@ -562,7 +568,7 @@ def student_required(view):
 def admin_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if get_current_user()["role"] != "admin":
+        if not is_staff(get_current_user()):
             abort(403)
         return view(*args, **kwargs)
 
@@ -579,7 +585,7 @@ def get_request_or_404(request_id):
     if not record:
         abort(404)
     user = get_current_user()
-    if user["role"] != "admin" and record["user_id"] != user["id"]:
+    if not is_staff(user) and record["user_id"] != user["id"]:
         abort(403)
     return record
 

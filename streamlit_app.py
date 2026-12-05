@@ -224,14 +224,16 @@ def reset_password_with_token(engine, token, password):
     return True
 
 
-def bootstrap_admin(engine):
-    email = setting("ADMIN_EMAIL", "")
-    password = setting("ADMIN_PASSWORD", "")
+def bootstrap_professor(engine):
+    email = setting("PROFESSOR_EMAIL", "") or setting("ADMIN_EMAIL", "")
+    password = setting("PROFESSOR_PASSWORD", "") or setting("ADMIN_PASSWORD", "")
     if not email or not password:
         with engine.connect() as connection:
             return (
                 connection.execute(
-                    select(users.c.id).where(users.c.role == "admin").limit(1)
+                    select(users.c.id)
+                    .where(users.c.role.in_(("admin", "professor")))
+                    .limit(1)
                 ).first()
                 is not None
             )
@@ -243,21 +245,24 @@ def bootstrap_admin(engine):
         if account is None:
             connection.execute(
                 insert(users).values(
-                    full_name=setting("ADMIN_NAME", "Administrador SENATI"),
+                    full_name=(
+                        setting("PROFESSOR_NAME", "")
+                        or setting("ADMIN_NAME", "Profesor SENATI")
+                    ),
                     email=normalized,
                     password_hash=generate_password_hash(password),
                     verified=True,
-                    role="admin",
+                    role="professor",
                 )
             )
-        elif account.role != "admin":
+        elif account.role not in ("admin", "professor"):
             connection.execute(
                 update(users)
                 .where(users.c.id == account.id)
                 .values(
                     password_hash=generate_password_hash(password),
                     verified=True,
-                    role="admin",
+                    role="professor",
                 )
             )
     return True
@@ -607,6 +612,29 @@ def request_status_label(status):
     }.get(status, status)
 
 
+def student_request_status(record):
+    if record["status"] == "pending":
+        return "Leída · En revisión" if record["viewed_at"] else "Pendiente · Sin leer"
+    return request_status_label(record["status"])
+
+
+def professor_read_status(record):
+    return "Leída" if record["viewed_at"] else "Sin leer"
+
+
+def mark_request_viewed(engine, request_id):
+    with engine.begin() as connection:
+        connection.execute(
+            update(study_requests)
+            .where(
+                study_requests.c.id == request_id,
+                study_requests.c.status == "pending",
+                study_requests.c.viewed_at.is_(None),
+            )
+            .values(viewed_at=func.current_timestamp())
+        )
+
+
 def send_request_notification(user):
     send_email(
         user["email"],
@@ -629,14 +657,20 @@ def render_student_requests(engine, user):
         return
     for record in records:
         title = "{} · {} · {}".format(
-            request_status_label(record["status"]),
+            student_request_status(record),
             record["program"],
             record["academic_period"],
         )
         with st.expander(title):
             st.write("**Código de estudiante:** {}".format(record["student_code"]))
             st.write("**Motivo:** {}".format(record["purpose"]))
-            st.write("**Estado:** {}".format(request_status_label(record["status"])))
+            st.write("**Estado:** {}".format(student_request_status(record)))
+            if record["status"] == "pending":
+                st.info(
+                    "El profesor ya leyó tu solicitud."
+                    if record["viewed_at"]
+                    else "El profesor aún no ha leído tu solicitud."
+                )
             if record["admin_note"]:
                 st.write("**Observación:** {}".format(record["admin_note"]))
             if record["status"] == "approved":
@@ -701,7 +735,7 @@ def render_new_request(engine, user):
         st.warning("La solicitud se guardó, pero no se envió el correo. {}".format(error))
 
 
-def fetch_admin_requests(engine):
+def fetch_staff_requests(engine):
     with engine.connect() as connection:
         return connection.execute(
             select(
@@ -717,86 +751,128 @@ def fetch_admin_requests(engine):
         ).mappings().all()
 
 
-def render_admin_requests(engine, admin):
-    st.subheader("Solicitudes recibidas")
-    records = fetch_admin_requests(engine)
+def render_staff_requests(engine, professor):
+    st.subheader("Solicitudes de estudiantes")
+    records = fetch_staff_requests(engine)
     if not records:
         st.info("Aún no hay solicitudes.")
         return
-    for record in records:
-        title = "{} · {} · {}".format(
-            request_status_label(record["status"]),
-            record["full_name"],
-            record["program"],
-        )
-        with st.expander(title):
-            st.write("**Correo:** {}".format(record["email"]))
-            st.write("**Código de estudiante:** {}".format(record["student_code"]))
-            st.write("**Periodo académico:** {}".format(record["academic_period"]))
-            st.write("**Motivo:** {}".format(record["purpose"]))
-            if record["status"] == "pending":
-                with st.form("review_{}".format(record["id"])):
-                    note = st.text_area("Observación", max_chars=500)
-                    approve = st.form_submit_button("Aprobar y emitir")
-                    reject = st.form_submit_button("Rechazar")
-                if approve or reject:
-                    decision = "approved" if approve else "rejected"
-                    certificate_number = (
-                        "SENATI-{}-{:06d}".format(datetime.now().year, record["id"])
-                        if approve
-                        else None
+    st.dataframe(
+        [
+            {
+                "Solicitud": "#{:06d}".format(record["id"]),
+                "Estudiante": record["full_name"],
+                "Carrera": record["program"],
+                "Periodo": record["academic_period"],
+                "Estado": student_request_status(record),
+            }
+            for record in records
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+    records_by_id = {record["id"]: record for record in records}
+    selected_id = st.selectbox(
+        "Abrir una solicitud",
+        options=[None] + list(records_by_id),
+        format_func=lambda request_id: (
+            "Selecciona una solicitud"
+            if request_id is None
+            else "#{:06d} · {} · {}".format(
+                request_id,
+                records_by_id[request_id]["full_name"],
+                records_by_id[request_id]["program"],
+            )
+        ),
+        key="professor_selected_request",
+    )
+    if selected_id is None:
+        return
+
+    record = records_by_id[selected_id]
+    if record["status"] == "pending" and not record["viewed_at"]:
+        mark_request_viewed(engine, selected_id)
+        st.rerun()
+
+    st.markdown("#### Solicitud #{:06d}".format(record["id"]))
+    st.write("**Estudiante:** {}".format(record["full_name"]))
+    st.write("**Correo:** {}".format(record["email"]))
+    st.write("**Código de estudiante:** {}".format(record["student_code"]))
+    st.write("**Carrera:** {}".format(record["program"]))
+    st.write("**Periodo académico:** {}".format(record["academic_period"]))
+    st.write("**Motivo:** {}".format(record["purpose"]))
+    st.write("**Estado:** {}".format(student_request_status(record)))
+    st.caption("Lectura del profesor: {}".format(professor_read_status(record)))
+    if record["admin_note"]:
+        st.write("**Observación:** {}".format(record["admin_note"]))
+
+    if record["status"] == "pending":
+        with st.form("review_{}".format(record["id"])):
+            note = st.text_area("Observación", max_chars=500)
+            approve = st.form_submit_button("Aprobar y emitir")
+            reject = st.form_submit_button("Rechazar")
+        if approve or reject:
+            decision = "approved" if approve else "rejected"
+            certificate_number = (
+                "SENATI-{}-{:06d}".format(datetime.now().year, record["id"])
+                if approve
+                else None
+            )
+            with engine.begin() as connection:
+                result = connection.execute(
+                    update(study_requests)
+                    .where(
+                        study_requests.c.id == record["id"],
+                        study_requests.c.status == "pending",
                     )
-                    with engine.begin() as connection:
-                        result = connection.execute(
-                            update(study_requests)
-                            .where(
-                                study_requests.c.id == record["id"],
-                                study_requests.c.status == "pending",
-                            )
-                            .values(
-                                status=decision,
-                                admin_note=note.strip(),
-                                certificate_number=certificate_number,
-                                reviewed_by=admin["id"],
-                                updated_at=func.current_timestamp(),
-                            )
-                        )
-                    if result.rowcount != 1:
-                        set_notice("warning", "Otro administrador ya atendió esta solicitud.")
-                        st.rerun()
-                    subject = (
-                        "Constancia aprobada - SENATI"
-                        if approve
-                        else "Actualización de solicitud - SENATI"
+                    .values(
+                        status=decision,
+                        admin_note=note.strip(),
+                        certificate_number=certificate_number,
+                        reviewed_by=professor["id"],
+                        viewed_at=func.coalesce(
+                            study_requests.c.viewed_at,
+                            func.current_timestamp(),
+                        ),
+                        updated_at=func.current_timestamp(),
                     )
-                    body = (
-                        "Hola {},\n\nTu solicitud fue aprobada. Número: {}."
-                        if approve
-                        else "Hola {},\n\nTu solicitud fue rechazada. Observación: {}"
-                    ).format(
-                        record["full_name"],
-                        certificate_number if approve else (note.strip() or "Sin observaciones."),
-                    )
-                    try:
-                        send_email(record["email"], subject, body)
-                        set_notice("success", "Decisión guardada y estudiante notificado.")
-                    except EmailDeliveryError as error:
-                        LOGGER.exception("No se pudo notificar la decisión")
-                        set_notice(
-                            "warning",
-                            "La decisión se guardó, pero no se envió el correo. {}".format(error),
-                        )
-                    st.rerun()
-            elif record["status"] == "approved":
-                st.write("**Número de constancia:** {}".format(record["certificate_number"]))
-                pdf = build_certificate_pdf(record)
-                st.download_button(
-                    "Descargar PDF",
-                    data=pdf,
-                    file_name="constancia-{}.pdf".format(record["certificate_number"]),
-                    mime="application/pdf",
-                    key="admin_download_{}".format(record["id"]),
                 )
+            if result.rowcount != 1:
+                set_notice("warning", "Otro profesor ya atendió esta solicitud.")
+                st.rerun()
+            subject = (
+                "Constancia aprobada - SENATI"
+                if approve
+                else "Actualización de solicitud - SENATI"
+            )
+            body = (
+                "Hola {},\n\nTu solicitud fue aprobada. Número: {}."
+                if approve
+                else "Hola {},\n\nTu solicitud fue rechazada. Observación: {}"
+            ).format(
+                record["full_name"],
+                certificate_number if approve else (note.strip() or "Sin observaciones."),
+            )
+            try:
+                send_email(record["email"], subject, body)
+                set_notice("success", "Decisión guardada y estudiante notificado.")
+            except EmailDeliveryError as error:
+                LOGGER.exception("No se pudo notificar la decisión")
+                set_notice(
+                    "warning",
+                    "La decisión se guardó, pero no se envió el correo. {}".format(error),
+                )
+            st.rerun()
+    elif record["status"] == "approved":
+        st.write("**Número de constancia:** {}".format(record["certificate_number"]))
+        pdf = build_certificate_pdf(record)
+        st.download_button(
+            "Descargar PDF",
+            data=pdf,
+            file_name="constancia-{}.pdf".format(record["certificate_number"]),
+            mime="application/pdf",
+            key="admin_download_{}".format(record["id"]),
+        )
 
 
 def render_signed_in_page(engine, user):
@@ -804,15 +880,15 @@ def render_signed_in_page(engine, user):
     st.sidebar.caption("Constancias de estudios")
     st.sidebar.write("Hola, {}".format(user["full_name"]))
     options = ["Mis solicitudes", "Nueva solicitud"]
-    if user["role"] == "admin":
+    if user["role"] in ("admin", "professor"):
         options = ["Solicitudes recibidas"]
     page = st.sidebar.radio("Menú", options)
     if st.sidebar.button("Cerrar sesión", use_container_width=True):
         st.session_state.pop("user_id", None)
         st.rerun()
     st.title("Gestión de constancias")
-    if user["role"] == "admin":
-        render_admin_requests(engine, user)
+    if user["role"] in ("admin", "professor"):
+        render_staff_requests(engine, user)
     elif page == "Nueva solicitud":
         render_new_request(engine, user)
     else:
@@ -949,9 +1025,9 @@ def main():
     database_url = setting("DATABASE_URL", "")
     try:
         engine = get_engine(database_url or None)
-        has_admin_config = bootstrap_admin(engine)
+        has_professor_config = bootstrap_professor(engine)
     except EmailNotValidError:
-        st.error("ADMIN_EMAIL debe ser una dirección de correo válida.")
+        st.error("PROFESSOR_EMAIL debe ser una dirección de correo válida.")
         st.stop()
     except (SQLAlchemyError, OSError, ValueError):
         st.error(
@@ -964,10 +1040,11 @@ def main():
             "Estás usando SQLite local. Para Streamlit Cloud, configura DATABASE_URL "
             "con una base PostgreSQL persistente; el disco local de la nube no es permanente."
         )
-    if not has_admin_config:
+    if not has_professor_config:
         st.warning(
-            "Aún no hay administrador inicial. Configura ADMIN_EMAIL, ADMIN_PASSWORD "
-            "y ADMIN_NAME en .env o en los Secrets de Streamlit Cloud."
+            "Aún no hay profesor inicial. Configura PROFESSOR_EMAIL, "
+            "PROFESSOR_PASSWORD y PROFESSOR_NAME en .env o en los Secrets de "
+            "Streamlit Cloud."
         )
 
     render_verify_query(engine)
